@@ -43,6 +43,12 @@ function App() {
   const cameraRef = useRef(null);
   const inputCanvasRef = useRef(null);
 
+  // Local video
+  const videoRef = useRef(null);
+  const videoInputRef = useRef(null);
+  const [videoSrc, setVideoSrc] = useState("");
+  const rafIdRef = useRef(null);
+
   // model status Ref
   const [warnUpTime, setWarnUpTime] = useState(0);
   const [inferenceTime, setInferenceTime] = useState(0);
@@ -179,6 +185,72 @@ function App() {
     handle_frame_continuous(inputCanvasCtx);
   }, [sessionsConfig]);
 
+  // ---------- Video handlers ----------
+  const handle_OpenVideo = useCallback((e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const url = URL.createObjectURL(file);
+    setVideoSrc(url);
+    e.target.value = null;
+
+    // cố gắng tự play sau khi set src (không bắt buộc)
+    setTimeout(() => {
+      videoRef.current?.play?.().catch(() => {});
+    }, 0);
+  }, []);
+
+  // chỉ đồng bộ kích thước khi metadata đã có
+  const handle_videoLoad = useCallback(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    inputCanvasRef.current.width = v.videoWidth;
+    inputCanvasRef.current.height = v.videoHeight;
+    overlayRef.current.width = v.videoWidth;
+    overlayRef.current.height = v.videoHeight;
+  }, []);
+
+  // bắt đầu vòng lặp infer khi video thực sự play
+  const handle_videoPlay = useCallback(() => {
+    const v = videoRef.current;
+    if (!v) return;
+
+    const ctx = inputCanvasRef.current.getContext("2d", {
+      willReadFrequently: true,
+    });
+
+    const loop = async () => {
+      if (!videoRef.current || v.paused || v.ended) return;
+
+      ctx.drawImage(v, 0, 0, v.videoWidth, v.videoHeight);
+      const [results, t] = await inference_pipeline(
+        inputCanvasRef.current,
+        sessionsConfig
+      );
+      setDetails(results);
+      setInferenceTime(t);
+      draw_bounding_boxes(results, overlayRef.current);
+
+      rafIdRef.current = requestAnimationFrame(loop);
+    };
+
+    cancelAnimationFrame(rafIdRef.current ?? 0);
+    rafIdRef.current = requestAnimationFrame(loop);
+  }, [sessionsConfig]);
+
+  const handle_CloseVideo = useCallback(() => {
+    if (rafIdRef.current) cancelAnimationFrame(rafIdRef.current);
+    const v = videoRef.current;
+    if (v) {
+      v.pause();
+      v.removeAttribute("src");
+      v.load();
+    }
+    if (videoSrc) URL.revokeObjectURL(videoSrc);
+    setVideoSrc("");
+    overlayRef.current.width = 0;
+    overlayRef.current.height = 0;
+  }, [videoSrc]);
+
   const handle_frame_continuous = useCallback(
     async (ctx) => {
       if (!cameraRef.current.srcObject) {
@@ -221,10 +293,7 @@ function App() {
         <div id="model-selector-container">
           <label htmlFor="model-selector">Model:</label>
           <select name="model-selector" ref={modelRef} onChange={loadModel}>
-            {/* <option value="YOUR_FILE_NAME">CUSTOM-MODEL</option> */}
-            <option value="yolo11n-simplify-dynamic">yolo11n-2.6M</option>
-            <option value="yolo11s-simplify-dynamic">yolo11s-9.4M</option>
-            <option value="yolo11m-simplify-dynamic">yolo11m-20.1M</option>
+            <option value="">none</option>
             {customModels.map((model, index) => (
               <option key={index} value={model.url}>
                 {model.name}
@@ -246,6 +315,7 @@ function App() {
 
       <div className="container bg-stone-700 shadow-lg relative min-w-[640px] min-h-[320px] flex justify-center items-center">
         <canvas ref={inputCanvasRef} hidden></canvas>
+
         <video
           className="block max-w-[720px] max-h-[640px] rounded-lg"
           ref={cameraRef}
@@ -253,6 +323,23 @@ function App() {
           hidden={!camera_stream}
           autoPlay
         ></video>
+
+        {/* Local video */}
+        <video
+          className="block max-w-[720px] max-h-[640px] rounded-lg"
+          ref={videoRef}
+          src={videoSrc || undefined}
+          onLoadedData={handle_videoLoad}  // chỉ sync size
+          onPlay={handle_videoPlay}        // bắt đầu loop
+          onPause={() => cancelAnimationFrame(rafIdRef.current ?? 0)}
+          onEnded={() => cancelAnimationFrame(rafIdRef.current ?? 0)}
+          hidden={!videoSrc}
+          autoPlay
+          muted
+          playsInline
+          controls
+        />
+
         <img
           id="img"
           ref={imgRef}
@@ -260,13 +347,13 @@ function App() {
           onLoad={handle_ImageLoad}
           className="block inset-0 max-w-[720px] max-h-[640px] rounded-lg"
         />
-        <canvas ref={overlayRef} className="absolute"></canvas>
+        <canvas ref={overlayRef} className="absolute pointer-events-none"></canvas>
       </div>
 
       <div id="btn-container" className="container flex justify-around">
         <button
           className="btn"
-          disabled={camera_stream || !isModelLoaded}
+          disabled={camera_stream || videoSrc || !isModelLoaded}
           onClick={() => {
             if (!imgSrc) {
               openImageRef.current.click();
@@ -291,19 +378,35 @@ function App() {
         <button
           className="btn"
           onClick={handle_ToggleCamera}
-          disabled={cameras.length === 0 || imgSrc || !isModelLoaded}
+          disabled={cameras.length === 0 || imgSrc || videoSrc || !isModelLoaded}
         >
           {camera_stream ? "Close Camera" : "Open Camera"}
         </button>
 
-        <label className="btn cursor-pointer">
+        {/* Open / Close Video */}
+        <button
+          className="btn"
+          disabled={(camera_stream || imgSrc) || (!videoSrc && !isModelLoaded)}
+          onClick={() => {
+            if (!videoSrc) {
+              videoInputRef.current.click();
+            } else {
+              handle_CloseVideo();
+            }
+          }}
+        >
+          {videoSrc ? "Close Video" : "Open Video"}
           <input
             type="file"
-            accept=".onnx"
-            onChange={handle_AddModel}
-            // ref={modelFileInputRef}
+            accept="video/*"
             hidden
+            ref={videoInputRef}
+            onChange={handle_OpenVideo}
           />
+        </button>
+
+        <label className="btn cursor-pointer">
+          <input type="file" accept=".onnx" onChange={handle_AddModel} hidden />
           <span>Add model</span>
         </label>
       </div>
